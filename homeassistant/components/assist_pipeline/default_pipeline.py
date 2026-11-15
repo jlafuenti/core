@@ -238,7 +238,7 @@ class _DefaultPipelineProcessor:
         if result is None:
             wake_word_output: dict[str, Any] = {}
         else:
-            self.host.accept_wake_word(result.wake_word_phrase)
+            await self.host.async_accept_wake_word(result.wake_word_phrase)
 
             if result.queued_audio:
                 # Add audio that was pending at detection.

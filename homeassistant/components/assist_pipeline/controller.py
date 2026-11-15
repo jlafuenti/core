@@ -4,6 +4,7 @@ from typing import Any, Protocol
 
 from homeassistant.core import Context, HomeAssistant, callback
 
+from .arbitration import WakeWordAudioLevel
 from .models import (
     AudioSettings,
     Pipeline,
@@ -74,6 +75,11 @@ class PipelineController(Protocol):
     def start_debug_recording(self, name: str) -> None:
         """Start a new debug recording."""
 
-    @callback
-    def accept_wake_word(self, wake_word_phrase: str) -> None:
-        """Apply the duplicate wake-up policy."""
+    @property
+    def wants_wake_word_audio_level(self) -> bool:
+        """Return whether accepting a wake word compares its audio."""
+
+    async def async_accept_wake_word(
+        self, wake_word_phrase: str, level: WakeWordAudioLevel | None = None
+    ) -> dict[str, Any] | None:
+        """Apply the policy for satellites hearing one wake word."""

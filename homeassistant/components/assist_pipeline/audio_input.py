@@ -9,9 +9,9 @@ from typing import TYPE_CHECKING, Any
 import audioop  # pylint: disable=deprecated-module
 
 from homeassistant.components import voice_support
-from homeassistant.core import callback
 from homeassistant.util import slugify
 
+from .arbitration import WakeWordAudioLevel, measure_wake_word_audio
 from .audio_enhancer import AudioEnhancer, EnhancedAudioChunk, MicroVadSpeexEnhancer
 from .const import BYTES_PER_CHUNK, MS_PER_CHUNK, SAMPLE_WIDTH, SATELLITE_ABORT
 from .controller import PipelineController
@@ -114,26 +114,21 @@ class AudioInput:
                     wake_word_audio_ms = wake_word_verdict.wake_word_audio_ms
 
             if wake_word_audio_ms is not None:
-                # Settle the wake word before reading its audio, so a refused or
-                # duplicate detection never waits on the stream
-                if (request.wake_word_phrase is not None) and (
-                    not self._accept_wake_word_audio(
-                        request.wake_word_phrase,
-                        wake_word_audio_ms,
-                        wake_word_verdict,
-                    )
-                ):
-                    return None
                 # Whole chunks only, since the partial chunk at the end is dropped
                 skipped_ms = (wake_word_audio_ms // MS_PER_CHUNK) * MS_PER_CHUNK
-                stt_stream = await self._async_split_wake_word_audio(
+                wake_word_stream = await self._async_settle_wake_word_audio(
                     stt_stream,
                     skipped_ms * BYTES_PER_CHUNK // MS_PER_CHUNK,
                     request.wake_word_phrase,
+                    wake_word_audio_ms,
+                    wake_word_verdict,
                 )
+                if wake_word_stream is None:
+                    return None
+                stt_stream = wake_word_stream
             elif request.wake_word_phrase is not None:
                 # The satellite detected the wake word itself
-                self.host.accept_wake_word(request.wake_word_phrase)
+                await self.host.async_accept_wake_word(request.wake_word_phrase)
 
         # Timestamps count from the start of the stream, as when the
         # pipeline detects the wake word itself
@@ -202,12 +197,47 @@ class AudioInput:
             self.host.wake_word_verification = "timed_out"
         return wake_word_verdict
 
-    @callback
-    def _accept_wake_word_audio(
+    async def _async_settle_wake_word_audio(
+        self,
+        stt_stream: AsyncIterable[bytes],
+        num_bytes: int,
+        wake_word_phrase: str | None,
+        wake_word_audio_ms: int,
+        verdict: voice_support.WakeWordAccepted | voice_support.WakeWordRejected | None,
+    ) -> AsyncIterable[bytes] | None:
+        """Return the audio after the wake word, or None if it was refused."""
+        level: WakeWordAudioLevel | None = None
+        # Comparing satellites takes the audio of the wake word, so it's read
+        # first. Otherwise the wake word is settled before reading its audio,
+        # so a refused or duplicate detection never waits on the stream.
+        compare = (
+            (wake_word_phrase is not None)
+            and self.host.wants_wake_word_audio_level
+            and not isinstance(verdict, voice_support.WakeWordRejected)
+        )
+        if compare:
+            wake_word_audio, stt_stream = await self._async_split_wake_word_audio(
+                stt_stream, num_bytes, wake_word_phrase
+            )
+            level = measure_wake_word_audio(wake_word_audio)
+        if (wake_word_phrase is not None) and (
+            not await self._async_accept_wake_word_audio(
+                wake_word_phrase, wake_word_audio_ms, verdict, level
+            )
+        ):
+            return None
+        if not compare:
+            _, stt_stream = await self._async_split_wake_word_audio(
+                stt_stream, num_bytes, wake_word_phrase
+            )
+        return stt_stream
+
+    async def _async_accept_wake_word_audio(
         self,
         wake_word_phrase: str,
         wake_word_audio_ms: int,
         verdict: voice_support.WakeWordAccepted | voice_support.WakeWordRejected | None,
+        level: WakeWordAudioLevel | None,
     ) -> bool:
         """Accept the wake word whose audio starts the stream, unless refused.
 
@@ -222,7 +252,11 @@ class AudioInput:
             accepted = False
             wake_word_output["reason"] = verdict.reason or "unverified"
         else:
-            self.host.accept_wake_word(wake_word_phrase)
+            arbitration = await self.host.async_accept_wake_word(
+                wake_word_phrase, level
+            )
+            if arbitration is not None:
+                wake_word_output["arbitration"] = arbitration
             accepted = True
 
         self.host.process_event(
@@ -240,8 +274,11 @@ class AudioInput:
         stt_stream: AsyncIterable[bytes],
         num_bytes: int,
         wake_word_phrase: str | None,
-    ) -> AsyncIterable[bytes]:
-        """Take the wake word audio off the start of the stream; return the rest."""
+    ) -> tuple[bytes, AsyncIterable[bytes]]:
+        """Take the wake word audio off the start of the stream.
+
+        Returns the wake word audio and the rest of the stream.
+        """
         # Read the wake word audio now, so it is captured (and saved to its own
         # debug recording) as when the pipeline detects the wake word itself
         try:
@@ -258,4 +295,4 @@ class AudioInput:
             f"00_wake-{slugify(wake_word_phrase or 'satellite')}"
         )
         self.host.capture_audio(wake_word_audio)
-        return stt_stream
+        return wake_word_audio, stt_stream
