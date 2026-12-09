@@ -114,6 +114,17 @@ async def _read_audio(
     return bytes(head), rest()
 
 
+async def _take_wake_word_audio(
+    audio_stream: AsyncIterable[bytes], num_bytes: int, measure: bool
+) -> tuple[WakeWordAudioLevel | None, AsyncGenerator[bytes]]:
+    """Take the wake word off the front of the audio, measured if it's compared."""
+    if not measure:
+        return None, _skip_audio(audio_stream, num_bytes)
+    # The wake word audio says which satellite heard it best
+    wake_word_audio, rest = await _read_audio(audio_stream, num_bytes)
+    return measure_wake_word_audio(wake_word_audio), rest
+
+
 @callback
 def _async_local_fallback_intent_filter(result: RecognizeResult) -> bool:
     """Filter out intents that are not local fallback."""
@@ -1332,14 +1343,9 @@ class _DefaultPipelineProcessor:
                 # Whole chunks only, since the partial chunk at the end is dropped
                 skipped_ms = (wake_word_audio_ms // MS_PER_CHUNK) * MS_PER_CHUNK
                 skipped_bytes = skipped_ms * BYTES_PER_CHUNK // MS_PER_CHUNK
-                if self.host.wants_wake_word_audio_level:
-                    # The wake word audio says which satellite heard it best
-                    wake_word_audio, stt_stream = await _read_audio(
-                        stt_stream, skipped_bytes
-                    )
-                    wake_word_level = measure_wake_word_audio(wake_word_audio)
-                else:
-                    stt_stream = _skip_audio(stt_stream, skipped_bytes)
+                wake_word_level, stt_stream = await _take_wake_word_audio(
+                    stt_stream, skipped_bytes, self.host.wants_wake_word_audio_level
+                )
 
         if stt_stream is not None:
             # Timestamps count from the start of the stream, as when the
